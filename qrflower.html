@@ -5,16 +5,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>Senin İçin</title>
   <style>
-    * { margin: 0; padding: 0; box-sizing: border-box; }
-    body {
+    * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      width: 100%;
+      height: 100dvh;
       background: #040107;
       overflow: hidden;
       display: flex;
       justify-content: center;
       align-items: center;
-      height: 100vh;
-      width: 100vw;
-      font-family: 'Segoe UI', system-ui, sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
     }
     canvas {
       display: block;
@@ -23,11 +23,11 @@
     }
     .replay {
       position: fixed;
-      bottom: 28px;
-      padding: 10px 26px;
-      background: rgba(255, 110, 180, 0.14);
-      border: 1px solid rgba(255, 170, 215, 0.4);
-      color: #ffe3f0;
+      bottom: max(24px, env(safe-area-inset-bottom, 24px));
+      padding: 11px 28px;
+      background: rgba(255, 105, 180, 0.14);
+      border: 1px solid rgba(255, 180, 220, 0.42);
+      color: #ffe6f3;
       border-radius: 999px;
       font-size: 14px;
       letter-spacing: 0.4px;
@@ -36,7 +36,7 @@
       -webkit-backdrop-filter: blur(8px);
       opacity: 0;
       pointer-events: none;
-      transition: opacity 1.2s ease, transform 0.2s ease, background 0.2s ease;
+      transition: opacity 1.2s ease, transform 0.2s ease;
     }
     .replay.show {
       opacity: 1;
@@ -44,354 +44,418 @@
     }
     .replay:active {
       transform: scale(0.95);
-      background: rgba(255, 110, 180, 0.28);
+      background: rgba(255, 105, 180, 0.3);
     }
   </style>
 </head>
 <body>
-  <canvas id="c"></canvas>
+  <canvas id="main"></canvas>
   <button class="replay" id="replayBtn">Tekrar İzle</button>
 
   <script>
-    const canvas = document.getElementById('c');
+    const canvas = document.getElementById('main');
     const ctx = canvas.getContext('2d');
     const replayBtn = document.getElementById('replayBtn');
 
-    let w, h, dpr, progress, time, sparkles, smokeOrbs;
+    // Nokta matrisi (diamond art) için düşük çözünürlüklü ara tuval
+    const off = document.createElement('canvas');
+    const octx = off.getContext('2d', { willReadFrequently: true });
+
+    let w, h, dpr, cell, cols, rows;
+    let progress = 0;
+    let time = 0;
+    let stars = [];
+    let smokes = [];
 
     function resize() {
       dpr = Math.min(window.devicePixelRatio || 1, 2);
-      w = canvas.width = window.innerWidth * dpr;
-      h = canvas.height = window.innerHeight * dpr;
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      w = canvas.width = Math.floor(window.innerWidth * dpr);
+      h = canvas.height = Math.floor(window.innerHeight * dpr);
+
+      // Telefonda hem detaylı hem 60fps olması için hücre boyutu
+      const minDim = Math.min(w, h);
+      cell = Math.max(3, Math.round(minDim / 105));
+      cols = Math.ceil(w / cell);
+      rows = Math.ceil(h / cell);
+      off.width = cols;
+      off.height = rows;
+
+      initEffects();
     }
 
-    function init() {
+    function initEffects() {
+      stars = Array.from({ length: 42 }, () => ({
+        x: Math.random() * w,
+        y: Math.random() * h,
+        size: (Math.random() * 4 + 2.5) * dpr,
+        phase: Math.random() * Math.PI * 2,
+        speed: 0.02 + Math.random() * 0.03,
+        isCross: Math.random() > 0.35
+      }));
+
+      smokes = Array.from({ length: 6 }, (_, i) => ({
+        angle: (i / 6) * Math.PI * 2,
+        speed: (0.004 + Math.random() * 0.004) * (i % 2 === 0 ? 1 : -1),
+        dist: 0.14 + Math.random() * 0.16,
+        radius: 0.32 + Math.random() * 0.18,
+        hue: 325 + Math.random() * 22
+      }));
+    }
+
+    function reset() {
       progress = 0;
       time = 0;
       replayBtn.classList.remove('show');
-
-      sparkles = Array.from({ length: 65 }, () => ({
-        x: Math.random() * w,
-        y: Math.random() * h,
-        r: (Math.random() * 2 + 0.5) * dpr,
-        a: Math.random() * Math.PI * 2,
-        speed: Math.random() * 0.025 + 0.008,
-        vy: -(Math.random() * 0.18 + 0.05) * dpr,
-        cross: Math.random() > 0.78
-      }));
-
-      smokeOrbs = Array.from({ length: 5 }, (_, i) => ({
-        angle: (i / 5) * Math.PI * 2,
-        dist: (0.12 + Math.random() * 0.18),
-        r: (0.22 + Math.random() * 0.15),
-        speed: 0.003 + Math.random() * 0.003,
-        hue: 325 + Math.random() * 25
-      }));
     }
 
-    function drawSmoke(cx, cy, baseScale, alpha) {
-      if (alpha <= 0) return;
+    function clamp01(v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
+    function easeOutCubic(t) { return 1 - Math.pow(1 - t, 3); }
+    function easeInOutSine(t) { return -(Math.cos(Math.PI * t) - 1) / 2; }
+
+    // Eğri sap çizimi (aşağıdan yukarıya doğru uzar)
+    function drawStem(c, x1, y1, cx, cy, x2, y2, p, thickness) {
+      if (p <= 0) return;
+      const steps = 32;
+      const maxStep = Math.floor(steps * p);
+      c.save();
+      c.beginPath();
+      for (let i = 0; i <= maxStep; i++) {
+        const t = i / steps;
+        const x = (1 - t) * (1 - t) * x1 + 2 * (1 - t) * t * cx + t * t * x2;
+        const y = (1 - t) * (1 - t) * y1 + 2 * (1 - t) * t * cy + t * t * y2;
+        if (i === 0) c.moveTo(x, y);
+        else c.lineTo(x, y);
+      }
+      const grad = c.createLinearGradient(x1, y1, x2, y2);
+      grad.addColorStop(0, '#3a6b35');
+      grad.addColorStop(0.5, '#6ea858');
+      grad.addColorStop(1, '#b6e391');
+      c.strokeStyle = grad;
+      c.lineWidth = thickness;
+      c.lineCap = 'round';
+      c.stroke();
+      c.restore();
+    }
+
+    // Uzun zambak yaprağı
+    function drawLeaf(c, x, y, angle, len, wid, p) {
+      if (p <= 0) return;
+      const e = easeOutCubic(p);
+      const l = len * e;
+      const wd = wid * e;
+      c.save();
+      c.translate(x, y);
+      c.rotate(angle);
+
+      const grad = c.createLinearGradient(0, 0, 0, -l);
+      grad.addColorStop(0, '#2c5428');
+      grad.addColorStop(0.55, '#6ca354');
+      grad.addColorStop(1, '#c8f0a8');
+
+      c.beginPath();
+      c.moveTo(0, 0);
+      c.bezierCurveTo(-wd, -l * 0.35, -wd * 0.7, -l * 0.78, 0, -l);
+      c.bezierCurveTo(wd * 0.7, -l * 0.78, wd, -l * 0.35, 0, 0);
+      c.fillStyle = grad;
+      c.fill();
+
+      // Parlak kenar
+      c.strokeStyle = 'rgba(215, 250, 185, 0.7)';
+      c.lineWidth = 0.7;
+      c.stroke();
+      c.restore();
+    }
+
+    // Cam dokulu tek zambak taç yaprağı
+    function drawLilyPetal(c, angle, len, wid, openP, isOuter) {
+      c.save();
+      c.rotate(angle * (0.2 + 0.8 * openP));
+
+      const L = len * (0.22 + 0.78 * openP);
+      const W = wid * (0.28 + 0.72 * openP);
+
+      const grad = c.createLinearGradient(0, 0, 0, -L);
+      grad.addColorStop(0, isOuter ? '#5c0a32' : '#7a0f44');
+      grad.addColorStop(0.28, isOuter ? '#b8256a' : '#d63384');
+      grad.addColorStop(0.68, '#ff77ba');
+      grad.addColorStop(0.92, '#ffd4ec');
+      grad.addColorStop(1, '#ffffff');
+
+      c.beginPath();
+      c.moveTo(0, 0);
+      c.bezierCurveTo(-W * 1.15, -L * 0.30, -W * 0.88, -L * 0.78, 0, -L);
+      c.bezierCurveTo(W * 0.88, -L * 0.78, W * 1.15, -L * 0.30, 0, 0);
+      c.fillStyle = grad;
+      c.fill();
+
+      // Parlak beyazımsı cam kenarı
+      c.strokeStyle = `rgba(255, 235, 248, ${0.85 * openP})`;
+      c.lineWidth = isOuter ? 0.9 : 1.15;
+      c.stroke();
+
+      // Orta parlak damar
+      c.beginPath();
+      c.moveTo(0, -L * 0.08);
+      c.lineTo(0, -L * 0.92);
+      c.strokeStyle = `rgba(255, 225, 245, ${0.55 * openP})`;
+      c.lineWidth = 0.75;
+      c.stroke();
+
+      // Zambak içi koyu benekler
+      if (openP > 0.45) {
+        c.fillStyle = `rgba(90, 5, 45, ${0.45 * openP})`;
+        for (let i = 0; i < 4; i++) {
+          const py = -L * (0.2 + i * 0.08);
+          const px = (i % 2 === 0 ? -1 : 1) * W * 0.22;
+          c.beginPath();
+          c.arc(px, py, 0.75, 0, Math.PI * 2);
+          c.fill();
+        }
+      }
+
+      c.restore();
+    }
+
+    // Tam 6 yapraklı açılan zambak
+    function drawLily(c, x, y, scale, openP, tilt) {
+      if (openP <= 0) return;
+      const e = easeOutCubic(openP);
+      const sway = Math.sin(time * 0.018 + x * 0.1) * 0.03 * e;
+
+      c.save();
+      c.translate(x, y);
+      c.rotate(tilt + sway);
+
+      // Arka 3 yaprak
+      const backAngles = [-1.18, 0, 1.18];
+      backAngles.forEach(a => drawLilyPetal(c, a, scale * 0.98, scale * 0.33, e, true));
+
+      // Ön 3 yaprak (daha parlak)
+      c.globalCompositeOperation = 'lighter';
+      const frontAngles = [-0.62, 0.62, 0.04];
+      frontAngles.forEach((a, idx) => {
+        drawLilyPetal(c, a, scale * (idx === 2 ? 0.86 : 1.04), scale * 0.35, e, false);
+      });
+      c.globalCompositeOperation = 'source-over';
+
+      // Çiçek ortası polenler (stamen)
+      if (e > 0.35) {
+        const sp = clamp01((e - 0.35) / 0.65);
+        const stamenAngles = [-0.42, -0.2, 0.02, 0.24, 0.45];
+        stamenAngles.forEach((a, i) => {
+          const sx = Math.sin(a * e) * scale * (0.48 + (i % 2) * 0.08) * sp;
+          const sy = -Math.cos(a * e) * scale * (0.52 + (i % 2) * 0.06) * sp;
+          c.beginPath();
+          c.moveTo(0, 0);
+          c.quadraticCurveTo(sx * 0.3, sy * 0.65, sx, sy);
+          c.strokeStyle = '#e8f59d';
+          c.lineWidth = 0.85;
+          c.stroke();
+
+          c.beginPath();
+          c.arc(sx, sy, 1.5, 0, Math.PI * 2);
+          c.fillStyle = '#fff1a8';
+          c.fill();
+        });
+      }
+
+      c.restore();
+    }
+
+    // Sağdaki büyük pembe tomurcuk
+    function drawBud(c, x, y, scale, openP, tilt) {
+      if (openP <= 0) return;
+      const e = easeOutCubic(openP);
+      const sway = Math.sin(time * 0.016 + 1.5) * 0.025 * e;
+
+      c.save();
+      c.translate(x, y);
+      c.rotate(tilt + sway);
+
+      const L = scale * 0.95 * e;
+      const W = scale * 0.31 * e;
+
+      const grad = c.createLinearGradient(0, 0, 0, -L);
+      grad.addColorStop(0, '#6da856');
+      grad.addColorStop(0.22, '#9e1c5c');
+      grad.addColorStop(0.62, '#ef5da8');
+      grad.addColorStop(0.9, '#ffd6ec');
+      grad.addColorStop(1, '#ffffff');
+
+      c.beginPath();
+      c.moveTo(0, 0);
+      c.bezierCurveTo(-W * 1.1, -L * 0.32, -W * 0.82, -L * 0.8, 0, -L);
+      c.bezierCurveTo(W * 0.82, -L * 0.8, W * 1.1, -L * 0.32, 0, 0);
+      c.fillStyle = grad;
+      c.fill();
+
+      c.strokeStyle = 'rgba(255, 235, 248, 0.85)';
+      c.lineWidth = 1.0;
+      c.stroke();
+
+      // Tomurcuk içi çizgi
+      c.beginPath();
+      c.moveTo(0, -L * 0.12);
+      c.quadraticCurveTo(-W * 0.25, -L * 0.5, 0, -L * 0.94);
+      c.strokeStyle = 'rgba(255, 210, 235, 0.55)';
+      c.lineWidth = 0.7;
+      c.stroke();
+
+      c.restore();
+    }
+
+    // Arka plan pembe duman / sis
+    function drawBackgroundSmoke(alpha) {
       ctx.save();
       ctx.globalCompositeOperation = 'screen';
-      smokeOrbs.forEach((orb, idx) => {
-        const a = orb.angle + time * orb.speed * (idx % 2 === 0 ? 1 : -1);
-        const ox = cx + Math.cos(a) * baseScale * (1.1 + orb.dist);
-        const oy = cy - baseScale * 0.4 + Math.sin(a * 1.5) * baseScale * 0.7;
-        const rad = baseScale * (1.6 + orb.r * 2);
+      const cx = w * 0.5;
+      const cy = h * 0.46;
+      const base = Math.min(w, h);
 
-        const g = ctx.createRadialGradient(ox, oy, 0, ox, oy, rad);
-        g.addColorStop(0, `hsla(${orb.hue}, 85%, 52%, ${0.09 * alpha})`);
-        g.addColorStop(0.5, `hsla(${orb.hue + 10}, 70%, 35%, ${0.04 * alpha})`);
+      smokes.forEach((s, i) => {
+        const a = s.angle + time * s.speed;
+        const sx = cx + Math.cos(a) * base * s.dist;
+        const sy = cy + Math.sin(a * 1.3) * base * s.dist * 1.1;
+        const rad = base * s.radius;
+
+        const g = ctx.createRadialGradient(sx, sy, 0, sx, sy, rad);
+        g.addColorStop(0, `hsla(${s.hue}, 82%, 48%, ${0.13 * alpha})`);
+        g.addColorStop(0.55, `hsla(${s.hue + 10}, 70%, 30%, ${0.05 * alpha})`);
         g.addColorStop(1, 'rgba(0,0,0,0)');
 
         ctx.fillStyle = g;
         ctx.beginPath();
-        ctx.arc(ox, oy, rad, 0, Math.PI * 2);
+        ctx.arc(sx, sy, rad, 0, Math.PI * 2);
         ctx.fill();
       });
       ctx.restore();
     }
 
-    function drawLeaf(x, y, angle, len, wid, p) {
-      if (p <= 0) return;
-      const ease = 1 - Math.pow(1 - p, 3);
-      ctx.save();
-      ctx.translate(x, y);
-      ctx.rotate(angle);
-
-      const l = len * ease;
-      const wd = wid * ease;
-
-      const grad = ctx.createLinearGradient(0, 0, 0, -l);
-      grad.addColorStop(0, 'rgba(40, 85, 45, 0.75)');
-      grad.addColorStop(0.6, 'rgba(95, 165, 85, 0.65)');
-      grad.addColorStop(1, 'rgba(175, 225, 145, 0.5)');
-
-      ctx.beginPath();
-      ctx.moveTo(0, 0);
-      ctx.quadraticCurveTo(-wd, -l * 0.45, 0, -l);
-      ctx.quadraticCurveTo(wd, -l * 0.45, 0, 0);
-      ctx.fillStyle = grad;
-      ctx.fill();
-
-      ctx.strokeStyle = `rgba(190, 240, 165, ${0.35 * ease})`;
-      ctx.lineWidth = 1.2 * dpr;
-      ctx.stroke();
-
-      // Orta damar
-      ctx.beginPath();
-      ctx.moveTo(0, 0);
-      ctx.lineTo(0, -l * 0.9);
-      ctx.strokeStyle = `rgba(210, 250, 180, ${0.3 * ease})`;
-      ctx.stroke();
-
-      ctx.restore();
-    }
-
-    function drawStem(x1, y1, cx, cy, x2, y2, stemP, widthScale = 1) {
-      if (stemP <= 0) return;
-      ctx.save();
-      ctx.beginPath();
-      const steps = 40;
-      for (let i = 0; i <= steps * stemP; i++) {
-        const t = i / steps;
-        const x = (1 - t) * (1 - t) * x1 + 2 * (1 - t) * t * cx + t * t * x2;
-        const y = (1 - t) * (1 - t) * y1 + 2 * (1 - t) * t * cy + t * t * y2;
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      }
-      const grad = ctx.createLinearGradient(x1, y1, x2, y2);
-      grad.addColorStop(0, 'rgba(55, 100, 50, 0.85)');
-      grad.addColorStop(1, 'rgba(135, 200, 110, 0.75)');
-      ctx.strokeStyle = grad;
-      ctx.lineWidth = 4.2 * widthScale * dpr;
-      ctx.lineCap = 'round';
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    function drawPetal(angle, scale, openFactor, hue, isBack) {
-      ctx.save();
-      ctx.rotate(angle * (0.25 + 0.75 * openFactor));
-
-      const len = scale * (0.25 + 0.75 * openFactor);
-      const wid = scale * (isBack ? 0.28 : 0.34) * (0.25 + 0.75 * openFactor);
-
-      // Cam gibi parlak taç yaprak geçişi
-      const grad = ctx.createLinearGradient(0, 0, 0, -len);
-      grad.addColorStop(0, `hsla(${hue - 18}, 85%, 22%, 0.55)`);
-      grad.addColorStop(0.35, `hsla(${hue - 5}, 92%, 52%, 0.58)`);
-      grad.addColorStop(0.78, `hsla(${hue + 10}, 100%, 78%, 0.78)`);
-      grad.addColorStop(1, `hsla(330, 100%, 96%, 0.96)`);
-
-      ctx.beginPath();
-      ctx.moveTo(0, 0);
-      ctx.bezierCurveTo(-wid * 1.05, -len * 0.32, -wid * 0.82, -len * 0.82, 0, -len);
-      ctx.bezierCurveTo(wid * 0.82, -len * 0.82, wid * 1.05, -len * 0.32, 0, 0);
-      ctx.fillStyle = grad;
-      ctx.fill();
-
-      // Kenar ışıması
-      ctx.strokeStyle = `hsla(${hue + 12}, 100%, 88%, ${(isBack ? 0.38 : 0.65) * openFactor})`;
-      ctx.lineWidth = (isBack ? 1.1 : 1.7) * dpr;
-      ctx.stroke();
-
-      // Merkez damar
-      ctx.beginPath();
-      ctx.moveTo(0, -len * 0.05);
-      ctx.lineTo(0, -len * 0.92);
-      ctx.strokeStyle = `rgba(255, 240, 250, ${0.42 * openFactor})`;
-      ctx.lineWidth = 1.2 * dpr;
-      ctx.stroke();
-
-      // Noktalı / elmas dokusu (matrix/shimmer efekti)
-      const rows = 11;
-      for (let r = 2; r < rows; r++) {
-        const t = r / rows;
-        const y = -len * t;
-        const rowHalfW = Math.sin(t * Math.PI) * wid * 0.72;
-        const cols = Math.max(1, Math.floor((rowHalfW / (4.2 * dpr))));
-        for (let c = -cols; c <= cols; c++) {
-          const x = cols === 0 ? 0 : (c / cols) * rowHalfW;
-          const shimmer = 0.45 + 0.55 * Math.sin(time * 0.04 + r * 0.7 + c * 0.9);
-          const alpha = (0.28 + 0.52 * t) * shimmer * openFactor * (isBack ? 0.7 : 1);
-          ctx.fillStyle = `rgba(255, 238, 248, ${alpha})`;
-          ctx.beginPath();
-          ctx.arc(x, y, (t > 0.7 ? 1.15 : 1.35) * dpr, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-
-      ctx.restore();
-    }
-
-    function drawFlower(cx, cy, scale, delay, tilt, swayAmp, swaySpeed) {
-      const localP = Math.max(0, Math.min(1, (progress - delay) / 0.58));
-      if (localP <= 0) return;
-      const ease = 1 - Math.pow(1 - localP, 3);
-      const sway = Math.sin(time * swaySpeed) * swayAmp * ease;
-
-      ctx.save();
-      ctx.translate(cx, cy);
-      ctx.rotate(tilt + sway);
-
-      // Yumuşak arka hale
-      const glow = ctx.createRadialGradient(0, -scale * 0.25, 0, 0, -scale * 0.25, scale * 1.55);
-      glow.addColorStop(0, `rgba(255, 85, 175, ${0.32 * ease})`);
-      glow.addColorStop(0.5, `rgba(215, 65, 145, ${0.12 * ease})`);
-      glow.addColorStop(1, 'rgba(0,0,0,0)');
-      ctx.fillStyle = glow;
-      ctx.beginPath();
-      ctx.arc(0, -scale * 0.25, scale * 1.55, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.globalCompositeOperation = 'screen';
-
-      // Arka yapraklar
-      [-1.08, 0, 1.08].forEach((ang) => {
-        drawPetal(ang, scale * 0.96, ease, 326, true);
-      });
-
-      // Ön yapraklar
-      [-0.56, 0.56].forEach((ang) => {
-        drawPetal(ang, scale * 1.02, ease, 338, false);
-      });
-
-      // En önde hafif açık alt yaprak
-      drawPetal(0.06, scale * 0.88, ease * 0.92, 344, false);
-
-      // Çiçek ortasındaki parlak polen uçları (stamen)
-      if (ease > 0.35) {
-        const stP = (ease - 0.35) / 0.65;
-        [-0.3, -0.15, 0, 0.16, 0.31].forEach((a, i) => {
-          const sx = Math.sin(a * ease) * scale * (0.42 + (i % 2) * 0.08) * stP;
-          const sy = -Math.cos(a * ease) * scale * (0.44 + (i % 2) * 0.06) * stP;
-          ctx.beginPath();
-          ctx.moveTo(0, 0);
-          ctx.quadraticCurveTo(sx * 0.25, sy * 0.65, sx, sy);
-          ctx.strokeStyle = `rgba(255, 225, 165, ${0.75 * stP})`;
-          ctx.lineWidth = 1.4 * dpr;
-          ctx.stroke();
-
-          ctx.beginPath();
-          ctx.arc(sx, sy, 3.1 * dpr, 0, Math.PI * 2);
-          ctx.fillStyle = `rgba(255, 244, 185, ${stP})`;
-          ctx.fill();
-        });
-      }
-
-      ctx.restore();
-    }
-
-    function drawBud(cx, cy, scale, delay, tilt) {
-      const localP = Math.max(0, Math.min(1, (progress - delay) / 0.5));
-      if (localP <= 0) return;
-      const ease = 1 - Math.pow(1 - localP, 3);
-      const sway = Math.sin(time * 0.018 + 1.2) * 0.025 * ease;
-
-      ctx.save();
-      ctx.translate(cx, cy);
-      ctx.rotate(tilt + sway);
-      ctx.globalCompositeOperation = 'screen';
-
-      const len = scale * 0.78 * ease;
-      const wid = scale * 0.24 * ease;
-
-      const grad = ctx.createLinearGradient(0, 0, 0, -len);
-      grad.addColorStop(0, 'rgba(130, 175, 100, 0.7)');
-      grad.addColorStop(0.35, 'rgba(215, 70, 135, 0.8)');
-      grad.addColorStop(1, 'rgba(255, 200, 230, 0.95)');
-
-      ctx.beginPath();
-      ctx.moveTo(0, 0);
-      ctx.bezierCurveTo(-wid, -len * 0.35, -wid * 0.75, -len * 0.85, 0, -len);
-      ctx.bezierCurveTo(wid * 0.75, -len * 0.85, wid, -len * 0.35, 0, 0);
-      ctx.fillStyle = grad;
-      ctx.fill();
-      ctx.strokeStyle = `rgba(255, 220, 240, ${0.55 * ease})`;
-      ctx.lineWidth = 1.3 * dpr;
-      ctx.stroke();
-
-      ctx.restore();
-    }
-
-    function drawSparkles() {
+    // Küçük 4 köşeli yıldız parıltıları
+    function drawStars() {
       ctx.save();
       ctx.globalCompositeOperation = 'screen';
-      sparkles.forEach(s => {
-        s.a += s.speed;
-        s.y += s.vy;
-        if (s.y < -10) s.y = h + 10;
-
-        const alpha = (Math.sin(s.a) * 0.5 + 0.5) * 0.85;
-        ctx.fillStyle = `rgba(255, 205, 235, ${alpha})`;
-        if (s.cross) {
-          const l = s.r * 2.8;
-          ctx.strokeStyle = `rgba(255, 225, 245, ${alpha * 0.8})`;
-          ctx.lineWidth = 1 * dpr;
+      stars.forEach(st => {
+        st.phase += st.speed;
+        const a = (Math.sin(st.phase) * 0.5 + 0.5) * 0.85;
+        if (st.isCross) {
+          ctx.strokeStyle = `rgba(255, 225, 245, ${a})`;
+          ctx.lineWidth = 1.1 * dpr;
           ctx.beginPath();
-          ctx.moveTo(s.x - l, s.y);
-          ctx.lineTo(s.x + l, s.y);
-          ctx.moveTo(s.x, s.y - l);
-          ctx.lineTo(s.x, s.y + l);
+          ctx.moveTo(st.x - st.size, st.y);
+          ctx.lineTo(st.x + st.size, st.y);
+          ctx.moveTo(st.x, st.y - st.size);
+          ctx.lineTo(st.x, st.y + st.size);
           ctx.stroke();
         } else {
+          ctx.fillStyle = `rgba(255, 200, 235, ${a})`;
           ctx.beginPath();
-          ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+          ctx.arc(st.x, st.y, st.size * 0.28, 0, Math.PI * 2);
           ctx.fill();
         }
       });
       ctx.restore();
     }
 
-    function animate() {
+    function render() {
       time += 1;
-      ctx.fillStyle = 'rgba(4, 1, 7, 0.38)';
-      ctx.fillRect(0, 0, w, h);
 
-      if (progress < 1.25) {
-        progress += 0.0042;
+      // Yavaş ve akıcı açılma hızı (~7-8 saniyede tam açılır)
+      if (progress < 1.2) {
+        progress += 0.0028;
       } else {
         replayBtn.classList.add('show');
       }
 
-      const cx = w / 2;
-      const baseY = h * 0.94;
-      const baseScale = Math.min(w, h) * 0.25;
+      // 1) Ara tuvale (offscreen) çiçeği çiz
+      octx.clearRect(0, 0, cols, rows);
 
-      const stemP = Math.min(1, progress / 0.36);
-      const leafP = Math.max(0, Math.min(1, (progress - 0.14) / 0.35));
+      const cx = cols * 0.5;
+      const baseY = rows * 0.96;
+      const S = Math.min(cols, rows * 0.82);
 
-      drawSmoke(cx, h * 0.54, baseScale, Math.min(1, progress * 1.1));
+      // Aşağıdan yukarıya zamanlama (fazlar)
+      const stemP1 = easeInOutSine(clamp01(progress / 0.34));
+      const stemP2 = easeInOutSine(clamp01((progress - 0.06) / 0.36));
+      const stemP3 = easeInOutSine(clamp01((progress - 0.10) / 0.34));
+
+      const leafLowP = clamp01((progress - 0.14) / 0.28);
+      const leafMidP = clamp01((progress - 0.22) / 0.28);
+
+      const leftLilyP = clamp01((progress - 0.30) / 0.45);
+      const topLilyP  = clamp01((progress - 0.44) / 0.45);
+      const budP      = clamp01((progress - 0.38) / 0.40);
 
       // Saplar
-      drawStem(cx, baseY, cx - baseScale * 0.35, h * 0.72, cx - baseScale * 0.52, h * 0.52, stemP, 1);
-      drawStem(cx, baseY, cx + baseScale * 0.28, h * 0.68, cx + baseScale * 0.44, h * 0.45, stemP, 1.05);
-      drawStem(cx + baseScale * 0.1, baseY, cx + baseScale * 0.52, h * 0.74, cx + baseScale * 0.72, h * 0.56, Math.max(0, Math.min(1, (progress - 0.08) / 0.36)), 0.78);
+      drawStem(octx, cx - S * 0.04, baseY, cx - S * 0.10, rows * 0.72, cx - S * 0.20, rows * 0.52, stemP1, 2.2);
+      drawStem(octx, cx + S * 0.02, baseY, cx + S * 0.01, rows * 0.62, cx + S * 0.05, rows * 0.33, stemP2, 2.3);
+      drawStem(octx, cx + S * 0.06, baseY, cx + S * 0.18, rows * 0.70, cx + S * 0.26, rows * 0.48, stemP3, 1.9);
 
-      // Yapraklar
-      drawLeaf(cx - baseScale * 0.18, h * 0.80, -0.78, baseScale * 0.72, baseScale * 0.16, leafP);
-      drawLeaf(cx + baseScale * 0.16, h * 0.78, 0.72, baseScale * 0.78, baseScale * 0.17, leafP);
-      drawLeaf(cx - baseScale * 0.34, h * 0.68, -0.95, baseScale * 0.52, baseScale * 0.12, leafP);
-      drawLeaf(cx + baseScale * 0.40, h * 0.67, 0.88, baseScale * 0.55, baseScale * 0.13, leafP);
+      // Yapraklar (aşağıdan yukarıya)
+      drawLeaf(octx, cx - S * 0.06, rows * 0.84, -0.75, S * 0.34, S * 0.07, leafLowP);
+      drawLeaf(octx, cx + S * 0.08, rows * 0.82, 0.72,  S * 0.36, S * 0.075, leafLowP);
+      drawLeaf(octx, cx - S * 0.12, rows * 0.70, -0.95, S * 0.28, S * 0.06, leafMidP);
+      drawLeaf(octx, cx + S * 0.14, rows * 0.68, 0.88,  S * 0.30, S * 0.065, leafMidP);
+      drawLeaf(octx, cx + S * 0.02, rows * 0.60, -0.55, S * 0.24, S * 0.055, leafMidP);
 
-      // Çiçekler ve tomurcuk
-      drawFlower(cx - baseScale * 0.52, h * 0.52, baseScale * 0.94, 0.24, -0.34, 0.022, 0.015);
-      drawFlower(cx + baseScale * 0.44, h * 0.45, baseScale * 1.12, 0.36, 0.26, 0.02, 0.013);
-      drawBud(cx + baseScale * 0.72, h * 0.56, baseScale * 0.72, 0.44, 0.42);
+      // Çiçekler (fotoğraftaki dizilim: sol zambak, üst zambak, sağ tomurcuk)
+      drawLily(octx, cx - S * 0.20, rows * 0.52, S * 0.35, leftLilyP, -0.45);
+      drawLily(octx, cx + S * 0.05, rows * 0.33, S * 0.38, topLilyP,  0.18);
+      drawBud(octx,  cx + S * 0.26, rows * 0.48, S * 0.30, budP,      0.28);
 
-      drawSparkles();
+      // 2) Ana ekranı temizle ve arka plan dumanını çiz
+      ctx.fillStyle = '#040107';
+      ctx.fillRect(0, 0, w, h);
+      drawBackgroundSmoke(clamp01(progress * 1.1));
 
-      requestAnimationFrame(animate);
+      // 3) Yumuşak neon/cam parlaması (bloom katmanı)
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      ctx.globalAlpha = 0.52;
+      ctx.filter = `blur(${Math.round(cell * 2.2)}px)`;
+      ctx.drawImage(off, 0, 0, w, h);
+      ctx.filter = 'none';
+      ctx.restore();
+
+      // 4) Ara tuvaldeki pikselleri parlayan nokta/elmas ızgarasına dönüştür
+      const imgData = octx.getImageData(0, 0, cols, rows).data;
+      const dotR = cell * 0.42;
+
+      ctx.save();
+      for (let y = 0; y < rows; y++) {
+        const py = y * cell + cell * 0.5;
+        for (let x = 0; x < cols; x++) {
+          const idx = (y * cols + x) * 4;
+          const a = imgData[idx + 3];
+          if (a < 28) continue;
+
+          const r = imgData[idx];
+          const g = imgData[idx + 1];
+          const b = imgData[idx + 2];
+
+          // Hafif ışıltı (shimmer)
+          const shimmer = 0.85 + 0.15 * Math.sin(time * 0.05 + x * 0.4 + y * 0.3);
+          const alpha = (a / 255) * shimmer;
+
+          ctx.fillStyle = `rgba(${r},${g},${b},${alpha.toFixed(2)})`;
+          ctx.beginPath();
+          ctx.arc(x * cell + cell * 0.5, py, dotR, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+
+      // 5) Yıldız parıltıları
+      drawStars();
+
+      requestAnimationFrame(render);
     }
 
     window.addEventListener('resize', resize);
-    replayBtn.addEventListener('click', init);
+    replayBtn.addEventListener('click', reset);
 
     resize();
-    init();
-    animate();
+    render();
   </script>
 </body>
 </html>
